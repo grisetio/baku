@@ -10,9 +10,9 @@
 //!
 //! * `/app/bin/ba-daemon` - read-only runtime executable, invoked as
 //!   `--render-child`,
-//! * `/app/lib` - read-only Blender runtime root (with `5.3` resources and
-//!   `lib/libbaku.so`), reachable through `LD_LIBRARY_PATH` and
-//!   `BAKU_LIB_DIR`,
+//! * `/app/lib` - read-only Blender runtime root (with `5.3` resources,
+//!   `libbaku.so` and the bundled `lib/` alongside it), reachable through
+//!   `LD_LIBRARY_PATH` and `BAKU_LIB_DIR`,
 //! * `/in/scene.blend` - one read-only scene,
 //! * `/out/frame.png` - the only writable host file, created by the broker,
 //! * `/jobs` - quota-limited private scratch (also `TMPDIR`, `HOME` and the
@@ -38,6 +38,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::Device;
 
+#[cfg(target_os = "linux")]
+mod elf;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

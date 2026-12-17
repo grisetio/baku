@@ -46,8 +46,11 @@ Brokers predating this handover need a one-time restart when idle.
 GPU sequences on clean builds can use different native profiles after a
 shared-frame comparison. Strict profiles require the same executable, Blender
 library, shim patch, platform, colour profile and Cycles device class. CPU profiling includes the
-model and instruction flags on Linux. Linux worker processes require a working
-`/usr/bin/bwrap`, user namespaces and seccomp. The NVIDIA profiles (OptiX and CUDA) permit only
+model and instruction flags on Linux. Linux worker processes require a working,
+verified root-owned bubblewrap (such as `/usr/bin/bwrap` on FHS distributions or
+the system profile's `bwrap` on NixOS and Guix), user namespaces and seccomp.
+Hosts without FHS library directories get only the individual root-owned files
+the renderer's ELF dependency closure needs, never a whole store. The NVIDIA profiles (OptiX and CUDA) permit only
 a single card, its control node and unified-memory node; a contained Cycles
 reference render must actually pass. No device substitution occurs on retry.
 On Apple silicon, Seatbelt limits the process to the read-only install, system

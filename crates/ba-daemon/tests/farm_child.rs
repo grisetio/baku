@@ -52,24 +52,65 @@ fn prepare<'a>(engine: &'a BlenderEngine, device: &str) -> impl FnMut(&str, Valu
 // an unsupported host.
 #[cfg(target_os = "linux")]
 fn namespaces_denied() -> bool {
-    let probe = std::process::Command::new("/usr/bin/bwrap")
+    use std::os::unix::fs::MetadataExt;
+    // Same lookup order as the launcher; only probe a root-owned non-writable
+    // executable. No host program is needed because the namespace refusal
+    // happens before bubblewrap execs anything.
+    let verified = |path: &Path| {
+        fs::metadata(path).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.uid() == 0
+                && meta.mode() & 0o022 == 0
+                && meta.mode() & 0o111 != 0
+        })
+    };
+    let fixed = [
+        "/usr/bin/bwrap",
+        "/run/wrappers/bin/bwrap",
+        "/run/current-system/sw/bin/bwrap",
+        "/run/current-system/profile/bin/bwrap",
+    ]
+    .map(std::path::PathBuf::from);
+    let mut bwrap = None;
+    for candidate in fixed {
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                if !verified(&candidate) {
+                    return false;
+                }
+                bwrap = Some(candidate);
+                break;
+            }
+        }
+    }
+    let bwrap = bwrap.or_else(|| {
+        std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("bwrap"))
+            .find(|path| verified(path))
+    });
+    let Some(bwrap) = bwrap else {
+        return false;
+    };
+    let Ok(probe) = std::process::Command::new(bwrap)
         .args([
             "--unshare-user",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
+            "--info-fd",
+            "1",
+            "--chdir",
+            "/",
             "--",
-            "/usr/bin/true",
+            "/__no_program",
         ])
         .env_clear()
         .output()
-        .unwrap();
+    else {
+        return false;
+    };
     !probe.status.success()
         && String::from_utf8_lossy(&probe.stderr)
             .contains("No permissions to create a new namespace")
