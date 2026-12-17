@@ -64,6 +64,14 @@ fn serialized_cuda_sequence() -> Result<()> {
     reserved_sequence(Device::Cuda)
 }
 
+#[test]
+#[ignore = "requires one team GPU token; exercises the AMD HIP lane"]
+fn serialized_hip_sequence() -> Result<()> {
+    let auto = super::Policy::default().devices(&BaConfig::default())?;
+    ensure!(auto.contains(&Device::Hip), "AUTO discovery skipped HIP");
+    reserved_sequence(Device::Hip)
+}
+
 fn reserved_sequence(device: Device) -> Result<()> {
     ensure!(
         std::env::var("BAKU_GPU").as_deref() == Ok("1")
@@ -121,8 +129,8 @@ fn sequence(device: Device) -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!(e.message))?;
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
-        if device != Device::Cpu {
-            // Same NVIDIA-authored document for the native and translated lanes.
+        if matches!(device, Device::Optix | Device::Cuda) {
+            // Only NVIDIA hosts can author the OptiX denoiser setting.
             engine.rna_set_str("scene.cycles.denoiser", "OPTIX")?;
             engine.rna_set_bool("scene.cycles.use_denoising", true)?;
         }

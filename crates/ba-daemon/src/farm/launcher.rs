@@ -138,6 +138,20 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
             .context("unknown NVIDIA device")?;
         profile.update(driver);
         profile.update(model);
+    } else if device == Device::Hip {
+        let card = sandbox::hip::detect()?;
+        let module = match fs::read_to_string("/sys/module/amdgpu/version") {
+            Ok(version) => Some(version),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        hip_profile(
+            &mut profile,
+            (card.vendor, card.device, card.revision),
+            &card.runtime,
+            &fs::read_to_string("/proc/sys/kernel/osrelease")?,
+            module.as_deref(),
+        )?;
     }
     #[cfg(windows)]
     if device != Device::Cpu {
@@ -153,6 +167,58 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         device,
         profile: profile.finalize().into(),
     })
+}
+
+/// Binds the model, kernel driver and exact HIP runtime. Deliberately omit
+/// serials, unique IDs, PCI addresses, KFD GPU IDs and every path.
+#[cfg(target_os = "linux")]
+fn hip_profile(
+    h: &mut Sha256,
+    (vendor, device, revision): (u16, u16, u8),
+    runtime: &Path,
+    kernel: &str,
+    module: Option<&str>,
+) -> Result<()> {
+    h.update(vendor.to_be_bytes());
+    h.update(device.to_be_bytes());
+    h.update([revision]);
+    h.update((kernel.len() as u64).to_be_bytes());
+    h.update(kernel);
+    h.update([u8::from(module.is_some())]);
+    if let Some(module) = module {
+        h.update((module.len() as u64).to_be_bytes());
+        h.update(module);
+    }
+    fingerprint(h, runtime)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hip_profile_is_stable_anonymous_and_driver_bound() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [a, b, c] = ["a", "b", "c"].map(|n| dir.path().join(n));
+    fs::write(&a, b"hip runtime 6.4")?;
+    fs::write(&b, b"hip runtime 6.4")?;
+    fs::write(&c, b"hip runtime 7.0")?;
+    let profile = |device, revision, runtime: &Path, kernel, module| -> Result<Hash> {
+        let mut h = Sha256::new();
+        hip_profile(&mut h, (0x1002, device, revision), runtime, kernel, module)?;
+        Ok(h.finalize().into())
+    };
+    let base = profile(0x744c, 0xc8, &a, "6.8.0\n", None)?;
+    assert_eq!(base, profile(0x744c, 0xc8, &a, "6.8.0\n", None)?);
+    // The same runtime bytes at another location yield the same profile.
+    assert_eq!(base, profile(0x744c, 0xc8, &b, "6.8.0\n", None)?);
+    for other in [
+        profile(0x7448, 0xc8, &a, "6.8.0\n", None)?,
+        profile(0x744c, 0xc0, &a, "6.8.0\n", None)?,
+        profile(0x744c, 0xc8, &a, "6.9.0\n", None)?,
+        profile(0x744c, 0xc8, &a, "6.8.0\n", Some("6.10.5\n"))?,
+        profile(0x744c, 0xc8, &c, "6.8.0\n", None)?,
+    ] {
+        assert_ne!(base, other);
+    }
+    Ok(())
 }
 
 pub(super) struct Launcher {

@@ -48,8 +48,14 @@ shared-frame comparison. Strict profiles require the same executable, Blender
 library, shim patch, platform, colour profile and Cycles device class. CPU profiling includes the
 model and instruction flags on Linux. Linux worker processes require a working
 `/usr/bin/bwrap`, user namespaces and seccomp. The NVIDIA profiles (OptiX and CUDA) permit only
-a single card, its control node and unified-memory node; a contained Cycles
-reference render must actually pass. No device substitution occurs on retry.
+a single card, its control node and unified-memory node. AMD HIP needs a
+working Vulkan driver and a system ROCm runtime in `/opt/rocm` or the system
+library directories. The worker must be able to open `/dev/kfd` and the
+matching DRM render node for reading and writing. KFD must report exactly
+one GPU, including integrated GPUs. Only HIP exposes the read-only KFD
+topology and the selected GPU's PCI attributes to the child. Every GPU
+must pass a contained Cycles reference render. No device substitution occurs on retry.
+
 On Apple silicon, Seatbelt limits the process to the read-only install, system
 libraries, a sealed input and the current job's private output. Metal uses
 only the GPU and system compiler services in the policy. The renderer warms

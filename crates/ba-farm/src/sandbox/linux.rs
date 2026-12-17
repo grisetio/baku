@@ -2,7 +2,7 @@
 //!
 //! The child is created with `--unshare-all` (user, pid, mount, net, ipc, uts
 //! and cgroup namespaces), a fresh private root, a private `/proc`, a minimal
-//! `/dev`, no host home, no `/run`, no `/sys` and no network interfaces, all
+//! `/dev`, no host home, no `/run`, no general sysfs or network access, all
 //! capabilities dropped and `no_new_privs` set from process birth. The only
 //! writable host path is one precreated frame file; scratch is a
 //! quota-limited tmpfs with no access to the broker's files.
@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
-use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES};
+use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES, hip};
 
 /// Installed bubblewrap launcher.
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -80,17 +80,14 @@ pub(super) fn command(
     output: &Path,
     device: Device,
 ) -> Result<Command> {
-    if !available(device) {
-        bail!("no verified render sandbox on this host; refusing to render");
-    }
+    ready().context("no verified render sandbox on this host; refusing to render")?;
     let entry = Entry {
         program: check_program(exe)?,
         args: vec![OsString::from("--render-child")],
         lib: Some(check_lib(lib)?),
         scene: Some(check_scene(scene)?),
     };
-    let output = check_output(output)?;
-    build(&entry, &output, device)
+    build(&entry, output, device)
 }
 
 /// Containment probe: same namespaces, mounts, limits, seccomp filter and
@@ -127,7 +124,7 @@ fn probe() -> Result<()> {
         arg(&mut args, value);
     }
     arg(&mut args, "--clearenv");
-    push_env(&mut args);
+    push_env(&mut args, Device::Cpu);
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
@@ -182,6 +179,7 @@ done < /proc/self/status
 [ \"$caps\" = 0000000000000000 ] || exit 13
 [ ! -e /sys ] || exit 14
 [ ! -e /dev/dri ] || exit 15
+[ ! -e /dev/kfd ] || exit 20
 [ ! -e /dev/nvidiactl ] || exit 16
 [ ! -e /home ] || exit 17
 [ ! -e /run ] || exit 18
@@ -213,12 +211,7 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
         }
     }
 
-    for node in device_binds(device)? {
-        let node = path_str(&node)?.to_owned();
-        arg(&mut args, "--dev-bind");
-        arg(&mut args, &node);
-        arg(&mut args, &node);
-    }
+    args.extend(device_binds(device)?);
     if device == Device::Optix {
         // Recent NVIDIA drivers ship the denoiser models outside libnvoptix.
         let models = "/usr/share/nvidia/nvoptix.bin";
@@ -252,7 +245,7 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
     }
     // Only this bounded, pre-opened inode can receive bytes on the host.
     // Never give the parser a writable directory on the broker's filesystem.
-    let frame = output.join(super::FRAME_FILE);
+    let frame = check_output(output)?.join(super::FRAME_FILE);
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -267,12 +260,7 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
     arg(&mut args, "/");
 
     arg(&mut args, "--clearenv");
-    push_env(&mut args);
-    if matches!(device, Device::Optix | Device::Cuda) {
-        for value in ["--setenv", "CUDA_VISIBLE_DEVICES", "0"] {
-            arg(&mut args, value);
-        }
-    }
+    push_env(&mut args, device);
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
@@ -382,16 +370,23 @@ fn add_runtime_root(args: &mut Vec<OsString>) -> Result<()> {
 
 /// The fixed child environment. Everything else is cleared by both the parent
 /// and `--clearenv`.
-fn push_env(args: &mut Vec<OsString>) {
-    for (key, value) in child_env() {
+fn push_env(args: &mut Vec<OsString>, device: Device) {
+    for (key, value) in child_env(device) {
         arg(args, "--setenv");
         arg(args, key);
         args.push(value);
     }
 }
 
-fn child_env() -> Vec<(&'static str, OsString)> {
+fn child_env(device: Device) -> Vec<(&'static str, OsString)> {
     let value = |text: &str| OsString::from(text);
+    let cuda = matches!(device, Device::Optix | Device::Cuda);
+    let hip = device == Device::Hip;
+    let libraries = if hip {
+        "/app/hip:/app/lib:/app/lib/lib:/opt/rocm/lib"
+    } else {
+        "/app/lib:/app/lib/lib"
+    };
     vec![
         ("PATH", value("/app/bin:/usr/bin:/bin")),
         ("HOME", value("/jobs/home")),
@@ -404,22 +399,25 @@ fn child_env() -> Vec<(&'static str, OsString)> {
         ("LC_ALL", value("C.UTF-8")),
         ("TZ", value("UTC")),
         ("BAKU_LIB_DIR", value("/app/lib")),
-        ("LD_LIBRARY_PATH", value("/app/lib:/app/lib/lib")),
-        // Hide any accelerator a driver might auto-detect on a CPU lane.
-        ("CUDA_VISIBLE_DEVICES", OsString::new()),
-        ("HIP_VISIBLE_DEVICES", OsString::new()),
-        ("ROCR_VISIBLE_DEVICES", OsString::new()),
+        ("LD_LIBRARY_PATH", value(libraries)),
+        ("CUDA_VISIBLE_DEVICES", value(if cuda { "0" } else { "" })),
+        ("HIP_VISIBLE_DEVICES", value(if hip { "0" } else { "" })),
+        ("ROCR_VISIBLE_DEVICES", value(if hip { "0" } else { "" })),
     ]
 }
 
-fn device_binds(device: Device) -> Result<Vec<PathBuf>> {
+fn device_binds(device: Device) -> Result<Vec<OsString>> {
     if device == Device::Cpu {
         return Ok(Vec::new());
+    }
+    if device == Device::Hip {
+        let card = hip::detect()?;
+        return Ok(hip_binds(card.minor, &card.runtime));
     }
     if !matches!(device, Device::Optix | Device::Cuda) {
         bail!("uncertified accelerator profile");
     }
-    let mut paths = Vec::with_capacity(NVIDIA.len());
+    let mut args = Vec::with_capacity(3 * NVIDIA.len());
     for node in NVIDIA {
         let path = PathBuf::from(node);
         if !path.is_absolute() {
@@ -431,9 +429,58 @@ fn device_binds(device: Device) -> Result<Vec<PathBuf>> {
         {
             bail!("invalid accelerator device");
         }
-        paths.push(path);
+        args.extend(["--dev-bind", node, node].map(OsString::from));
     }
-    Ok(paths)
+    Ok(args)
+}
+
+fn hip_binds(minor: u32, runtime: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    let render = hip::render_node(minor);
+    for node in [Path::new(hip::KFD), &render] {
+        args.extend(["--dev-bind".into(), node.into(), node.into()]);
+    }
+    args.extend(["--ro-bind", hip::TOPOLOGY, hip::TOPOLOGY].map(OsString::from));
+
+    // libdrm enumerates device/drm by name. Give it only this render node.
+    // RADV also needs the PCI subsystem link and IDs to initialize Vulkan.
+    // Never expose the PCI tree, primary card, KFD proc or other sysfs.
+    let pci = hip::pci_device(minor);
+    let drm = pci.join("drm").join(render.file_name().unwrap());
+    args.extend(["--dir".into(), drm.into()]);
+    args.extend([
+        "--symlink".into(),
+        "/sys/bus/pci".into(),
+        pci.join("subsystem").into(),
+    ]);
+    for name in [
+        "uevent",
+        "vendor",
+        "device",
+        "subsystem_vendor",
+        "subsystem_device",
+    ] {
+        let path = pci.join(name);
+        args.extend(["--ro-bind".into(), path.clone().into(), path.into()]);
+    }
+    let ids = "/usr/share/libdrm/amdgpu.ids";
+    args.extend(["--ro-bind-try", ids, ids].map(OsString::from));
+
+    // Pin hipew's first lookup to the profiled file, even on a distro with
+    // just a versioned SONAME. System library roots are already read-only.
+    args.extend([
+        "--ro-bind".into(),
+        runtime.into(),
+        "/app/hip/libamdhip64.so".into(),
+    ]);
+    if runtime.starts_with("/opt") {
+        args.extend([
+            "--ro-bind".into(),
+            runtime.parent().unwrap().into(),
+            "/opt/rocm/lib".into(),
+        ]);
+    }
+    args
 }
 
 fn check_program(exe: &Path) -> Result<PathBuf> {
@@ -926,6 +973,7 @@ mod tests {
         let denied = denied_syscalls();
         for number in [
             libc::SYS_ptrace,
+            libc::SYS_kcmp,
             libc::SYS_mount,
             libc::SYS_unshare,
             libc::SYS_bpf,
@@ -938,10 +986,74 @@ mod tests {
 
     #[test]
     fn uncertified_drivers_are_not_advertised() {
-        for device in [Device::Hip, Device::Oneapi, Device::Metal] {
+        for device in [Device::Oneapi, Device::Metal] {
             assert!(!available(device), "{:?} must not be advertised", device);
         }
-        let _ = available(Device::Cpu);
+    }
+
+    #[test]
+    fn accelerator_visibility_is_lane_specific() {
+        for device in [Device::Cpu, Device::Cuda, Device::Optix, Device::Hip] {
+            let env: std::collections::HashMap<_, _> = child_env(device).into_iter().collect();
+            let hip = device == Device::Hip;
+            let cuda = matches!(device, Device::Cuda | Device::Optix);
+            assert_eq!(env["HIP_VISIBLE_DEVICES"], if hip { "0" } else { "" });
+            assert_eq!(env["ROCR_VISIBLE_DEVICES"], if hip { "0" } else { "" });
+            assert_eq!(env["CUDA_VISIBLE_DEVICES"], if cuda { "0" } else { "" });
+            assert_eq!(
+                env["LD_LIBRARY_PATH"]
+                    .to_str()
+                    .unwrap()
+                    .contains("/opt/rocm/lib"),
+                hip
+            );
+        }
+    }
+
+    #[test]
+    fn hip_exposes_only_its_render_node_and_read_only_driver_inputs() {
+        let runtime = Path::new("/opt/rocm-7.2/lib/libamdhip64.so.7");
+        let args = hip_binds(131, runtime);
+        let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        let mut nodes = Vec::new();
+        let mut sysfs = Vec::new();
+        for triple in args.windows(3) {
+            match triple {
+                ["--dev-bind", src, dst] => {
+                    assert_eq!(src, dst);
+                    nodes.push(*src);
+                }
+                ["--ro-bind", src, dst] if src.starts_with("/sys/") => {
+                    assert_eq!(src, dst);
+                    sysfs.push(*src);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(nodes, ["/dev/kfd", "/dev/dri/renderD131"]);
+        assert_eq!(
+            sysfs,
+            [
+                hip::TOPOLOGY,
+                "/sys/dev/char/226:131/device/uevent",
+                "/sys/dev/char/226:131/device/vendor",
+                "/sys/dev/char/226:131/device/device",
+                "/sys/dev/char/226:131/device/subsystem_vendor",
+                "/sys/dev/char/226:131/device/subsystem_device",
+            ]
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--dir", "/sys/dev/char/226:131/device/drm/renderD131"])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/opt/rocm-7.2/lib", "/opt/rocm/lib"])
+        );
+        for forbidden in ["--bind", "/sys", "/dev/dri", "/dev/dri/card0", "/opt"] {
+            assert!(!args.contains(&forbidden));
+        }
+        assert!(device_binds(Device::Cpu).unwrap().is_empty());
     }
 
     #[test]
@@ -1002,9 +1114,17 @@ mod tests {
             args.windows(2)
                 .any(|window| window[0] == "--symlink" && window[1] == "/jobs/tmp")
         );
-        for forbidden in ["--share-net", "--dev-bind", "/home", "/sys", "/run"] {
+        for forbidden in [
+            "--share-net",
+            "--dev-bind",
+            "/home",
+            "/sys",
+            "/dev/dri",
+            "/dev/kfd",
+            "/run",
+        ] {
             assert!(
-                !args.iter().any(|arg| arg == forbidden),
+                !args.iter().any(|arg| Path::new(arg).starts_with(forbidden)),
                 "{forbidden} must not appear in {args:?}"
             );
         }

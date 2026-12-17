@@ -300,6 +300,25 @@ sentinel that runs inside the containment test. The release build passed all
 sequences (16 home and 4 on each of two workers), a 12-cell sheet, home
 MP4/AAC, priority, one retry after SIGKILL, resume, cancel and revoke.
 
+**Linux AMD HIP.** On a Radeon RX 6900 XT (gfx1030), ROCm 7.2.4 and
+Mesa RADV in a rootless Debian 12 container, the production launcher ran
+the contained factory probe and six 256×144 Cycles frames. Home verified
+three local and three worker frames with no retries. This is a one-card
+loopback check, not a throughput or cross-machine comparison. To repeat
+on an idle single-GPU worker:
+
+```sh
+cargo build --locked -p ba-daemon
+BAKU_GPU=1 cargo test --locked -p ba-daemon --lib farm::physical::serialized_hip_sequence -- --ignored --exact --nocapture
+```
+
+KFD used a dynamic device number (`239:0`), not the misc major. HIP
+needed the KFD topology and libdrm's render-node directory. With only
+the Radeon Vulkan driver enabled, Blender also needed the PCI subsystem
+link, uevent and PCI IDs. No whole PCI subtree or primary card was mounted.
+The syscall filter stayed in place: a separate probe received `EPERM` from
+`kcmp` and still allocated GPU memory.
+
 **Apple M4 Max.** The standard release binary and macOS user Keychain
 completed pairing. On macOS 27.2.1 the kernel's effective Seatbelt
 permissions were checked inside the child. In both CPU and Metal profiles

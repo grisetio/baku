@@ -254,22 +254,29 @@ fn platform_gpus() -> Vec<Device> {
     // Try only platform candidates. A driver file or OS is never proof
     // of availability: each worker must pass its own exact-device probe.
     #[cfg(target_os = "linux")]
-    let gpu = if Path::new("/dev/nvidia0").exists()
-        && single_card(Path::new("/proc/driver/nvidia/gpus"))
-    {
-        &[Device::Optix, Device::Cuda][..]
-    } else {
-        &[]
+    let gpu = {
+        let mut gpu = if Path::new("/dev/nvidia0").exists()
+            && single_card(Path::new("/proc/driver/nvidia/gpus"))
+        {
+            vec![Device::Optix, Device::Cuda]
+        } else {
+            vec![]
+        };
+        // AMD follows NVIDIA, so existing hosts keep their preferred lane.
+        if ba_farm::sandbox::hip::detect().is_ok() {
+            gpu.push(Device::Hip);
+        }
+        gpu
     };
     #[cfg(target_os = "macos")]
-    let gpu = &[Device::Metal];
+    let gpu = vec![Device::Metal];
     #[cfg(windows)]
-    let gpu: &[Device] = if platform::nvidia_driver_present() {
-        &[Device::Optix, Device::Cuda, Device::Hip, Device::Oneapi]
+    let gpu = if platform::nvidia_driver_present() {
+        vec![Device::Optix, Device::Cuda, Device::Hip, Device::Oneapi]
     } else {
-        &[Device::Hip, Device::Oneapi]
+        vec![Device::Hip, Device::Oneapi]
     };
-    gpu.to_vec()
+    gpu
 }
 
 #[test]

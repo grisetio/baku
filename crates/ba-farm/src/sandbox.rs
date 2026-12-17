@@ -19,8 +19,9 @@
 //!   XDG directories).
 //!
 //! Everything else is absent: the host home directory, service sockets,
-//! `/run`, `/sys`, external routes, unapproved devices and inherited file
-//! descriptors. The environment is cleared to a fixed allowlist, the process
+//! `/run`, external routes, unapproved devices and inherited file
+//! descriptors. Only HIP sees any sysfs: the KFD topology and selected PCI
+//! attributes, read-only. The environment is cleared to a fixed allowlist, the process
 //! group is disposable, and the child dies with the broker. On macOS and
 //! Windows the kernel confines one native job directory instead of mounting
 //! it into a namespace. These launchers provide the paths to the bootstrap.
@@ -38,6 +39,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::Device;
 
+#[cfg(target_os = "linux")]
+pub mod hip;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
